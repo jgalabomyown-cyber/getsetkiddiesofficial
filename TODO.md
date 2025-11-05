@@ -1,3 +1,4 @@
 - [x] Modify views/pages/dashboard.ejs: Remove the "Start Tracking" button from the dashboard.
 - [x] Modify views/pages/track-child.ejs: Add a "Start Tracking" button to the track-child page for the selected child.
 - [x] Create public/js/locationtracker.js: Implement periodic location fetching using setInterval every 15 minutes, use navigator.geolocation, send to /api/locations, include error handling and visual feedback.
+- [x] Make the application responsive for mobile devices by adding CSS media queries and adjusting layouts.
