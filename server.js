@@ -5,18 +5,53 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import session from "express-session";
-import db from "./db/connection.js"; // ✅ unified PostgreSQL connection
+import expressListEndpoints from "express-list-endpoints";
+import mysql from "mysql2/promise";
+import pkg from "pg";
+
 import parentRoutes from "./api/parents.js";
 import childRoutes from "./api/children.js";
 import locationRoutes from "./api/locations.js";
 import geofenceRoutes from "./api/geofence.js";
-import expressListEndpoints from "express-list-endpoints";
 
 dotenv.config();
 
 const app = express();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// 🔹 Detect Environment and Choose DB
+let db;
+if (process.env.RENDER === "true" || process.env.DATABASE_URL) {
+  // ✅ PostgreSQL for Render
+  const { Pool } = pkg;
+  db = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false },
+  });
+  console.log("✅ Connected to PostgreSQL (Render)");
+} else {
+  // ✅ MySQL for local development
+  db = await mysql.createPool({
+    host: process.env.DB_HOST || "localhost",
+    user: process.env.DB_USER || "root",
+    password: process.env.DB_PASSWORD || "",
+    database: process.env.DB_NAME || "child_tracker",
+    waitForConnections: true,
+    connectionLimit: 10,
+    queueLimit: 0,
+  });
+  console.log("✅ Connected to MySQL (Local)");
+}
+
+// 🔄 Keep connection alive (important for Render)
+setInterval(async () => {
+  try {
+    if (db.query) await db.query("SELECT 1");
+  } catch (err) {
+    console.warn("⚠️ Keep-alive query failed:", err.message);
+  }
+}, 60000);
 
 // ✅ Middleware setup
 app.use(express.json());
@@ -34,27 +69,31 @@ app.use(
     resave: false,
     saveUninitialized: false,
     cookie: {
-      secure: false, // use true only if HTTPS
+      secure: false,
       httpOnly: true,
       maxAge: 1000 * 60 * 60, // 1 hour
     },
   })
 );
 
-// ✅ Routes
-console.log("✅ Children route module loaded:", !!childRoutes);
+// ✅ API Routes
 app.use("/api/parents", parentRoutes);
 app.use("/api/children", childRoutes);
 app.use("/api/locations", locationRoutes);
 app.use("/api/geofence", geofenceRoutes);
 
-// ✅ Test database connection (only runs when visiting /test-db)
+// ✅ Test database connection
 app.get("/test-db", async (req, res) => {
   try {
-    const result = await db.query("SELECT NOW()");
-    res.json({ connected: true, time: result.rows[0] });
+    if (process.env.RENDER === "true" || process.env.DATABASE_URL) {
+      const result = await db.query("SELECT NOW()");
+      res.json({ connected: true, time: result.rows[0] });
+    } else {
+      const [rows] = await db.query("SELECT NOW()");
+      res.json({ connected: true, time: rows[0] });
+    }
   } catch (err) {
-    console.error(err);
+    console.error("❌ Database test failed:", err);
     res.status(500).send("Database connection error");
   }
 });
@@ -66,10 +105,11 @@ app.get("/", (req, res) =>
 
 app.get("/login", (req, res) => res.render("pages/login"));
 
-app.get("/register", (req, res) => {
-  res.render("pages/register", { title: "Parent Registration" });
-});
+app.get("/register", (req, res) =>
+  res.render("pages/register", { title: "Parent Registration" })
+);
 
+// ✅ Dashboard
 app.get("/dashboard", async (req, res) => {
   if (!req.session.parent) return res.redirect("/login");
 
@@ -80,15 +120,18 @@ app.get("/dashboard", async (req, res) => {
            l.latitude, l.longitude, l.readable_address, l.date_time as last_location_time
     FROM registered_children rc
     LEFT JOIN locations l ON rc.id = l.child_id
-    WHERE rc.parent_id = $1
+    WHERE rc.parent_id = ${process.env.RENDER ? "$1" : "?"}
     ORDER BY rc.id, l.date_time DESC
   `;
 
   try {
-    const { rows: results } = await db.query(sql, [parentId]);
+    const results = process.env.RENDER
+      ? (await db.query(sql, [parentId])).rows
+      : (await db.query(sql, [parentId]))[0];
+
     const childrenMap = new Map();
 
-    results.forEach(row => {
+    results.forEach((row) => {
       if (!childrenMap.has(row.id)) {
         childrenMap.set(row.id, {
           id: row.id,
@@ -107,52 +150,61 @@ app.get("/dashboard", async (req, res) => {
       }
     });
 
-    const childrenWithGeofence = Array.from(childrenMap.values()).map(async child => {
-      const safezoneSql = `
-        SELECT geofence_lat, geofence_lng, geofence_radius
-        FROM registered_children
-        WHERE id = $1
-      `;
-      const { rows: safezoneResults } = await db.query(safezoneSql, [child.id]);
+    const childrenWithGeofence = await Promise.all(
+      Array.from(childrenMap.values()).map(async (child) => {
+        const safezoneSql = `
+          SELECT geofence_lat, geofence_lng, geofence_radius
+          FROM registered_children
+          WHERE id = ${process.env.RENDER ? "$1" : "?"}
+        `;
+        const result = process.env.RENDER
+          ? await db.query(safezoneSql, [child.id])
+          : await db.query(safezoneSql, [child.id]);
 
-      if (safezoneResults.length > 0 && safezoneResults[0].geofence_lat) {
-        const geo = safezoneResults[0];
-        const presets = {
-          "10.7147,122.5621": "University of Iloilo",
-          "10.8322,122.4156": "Tubungan Public Market",
-          "10.7833,122.3833": "Leon Public Market",
-        };
-        const coordKey = `${parseFloat(geo.geofence_lat).toFixed(4)},${parseFloat(geo.geofence_lng).toFixed(4)}`;
-        const locationName = presets[coordKey];
-        child.safezone = locationName
-          ? `${locationName} (${geo.geofence_radius}m radius)`
-          : `Custom Location (${geo.geofence_radius}m radius)`;
-      } else {
-        child.safezone = "Not set";
-      }
-      return child;
-    });
+        const safezoneResults = process.env.RENDER
+          ? result.rows
+          : result[0];
 
-    const finalChildren = await Promise.all(childrenWithGeofence);
+        if (safezoneResults.length > 0 && safezoneResults[0].geofence_lat) {
+          const geo = safezoneResults[0];
+          const presets = {
+            "10.7147,122.5621": "University of Iloilo",
+            "10.8322,122.4156": "Tubungan Public Market",
+            "10.7833,122.3833": "Leon Public Market",
+          };
+          const coordKey = `${parseFloat(geo.geofence_lat).toFixed(4)},${parseFloat(
+            geo.geofence_lng
+          ).toFixed(4)}`;
+          const locationName = presets[coordKey];
+          child.safezone = locationName
+            ? `${locationName} (${geo.geofence_radius}m radius)`
+            : `Custom Location (${geo.geofence_radius}m radius)`;
+        } else {
+          child.safezone = "Not set";
+        }
+        return child;
+      })
+    );
+
     res.render("pages/dashboard", {
       title: "Get Set Kiddies",
       parent: req.session.parent,
-      children: finalChildren,
+      children: childrenWithGeofence,
     });
   } catch (err) {
-    console.error("Error fetching dashboard data:", err);
+    console.error("❌ Error fetching dashboard data:", err);
     res.status(500).send("Database error");
   }
 });
-
-// ... (other routes like /track-child, /profile, etc., can remain as-is but replace "?" with "$1")
 
 // ✅ Start server
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`🚀 Server running at http://localhost:${PORT}`);
   const routes = expressListEndpoints(app);
-  routes.forEach(r =>
+  routes.forEach((r) =>
     console.log(`Route: ${r.path} → [${r.methods.join(", ")}]`)
   );
 });
+
+export default db;
